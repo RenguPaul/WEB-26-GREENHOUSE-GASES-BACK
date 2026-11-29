@@ -1,10 +1,9 @@
-import math
-
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 
 from api.dependencies import get_current_user_id
+from core.climate import calculate_temperature_change
 from db.session import async_session_maker
 from repositories.greenhouse_gas import (
     create_draft_greenhouse_gas,
@@ -19,39 +18,8 @@ from repositories.greenhouse_gas import (
 router = APIRouter()
 templates = Jinja2Templates(directory="templates")
 
-# В БД image_url и video_url обязательны.
-# Пользователь не вводит их на первом шаге, поэтому при создании
-# черновика используются стандартные медиафайлы проекта.
 DEFAULT_IMAGE_URL = "/static/media/default-greenhouse.jpg"
 DEFAULT_VIDEO_URL = "/static/media/default-greenhouse.mp4"
-
-REFERENCE_CO2_PPM = 280.0
-CLIMATE_SENSITIVITY_C = 3.0
-
-
-def calculate_temperature_change(
-    concentration_ppm: float,
-) -> float:
-    """
-    Упрощённый расчёт изменения средней температуры
-    относительно базовой концентрации CO₂ = 280 ppm.
-
-    ΔT = S * log2(C / C0)
-
-    S  = 3 °C
-    C0 = 280 ppm
-    """
-
-    if concentration_ppm <= 0:
-        return 0.0
-
-    return round(
-        CLIMATE_SENSITIVITY_C
-        * math.log2(
-            concentration_ppm / REFERENCE_CO2_PPM
-        ),
-        1,
-    )
 
 
 def get_media_url(
@@ -109,7 +77,10 @@ async def delete_greenhouse_gas_request(
     if not deleted:
         raise HTTPException(
             status_code=404,
-            detail="Парниковый газ не найден или не принадлежит текущему пользователю",
+            detail=(
+                "Парниковый газ не найден или не принадлежит "
+                "текущему пользователю"
+            ),
         )
 
     return JSONResponse(
@@ -145,9 +116,7 @@ async def get_greenhouse_gas_request(
         greenhouse_gas = serialize_greenhouse_gas(draft)
 
     first_greenhouse_gas_id = (
-        published[0].id
-        if published
-        else None
+        published[0].id if published else None
     )
 
     return templates.TemplateResponse(
@@ -171,7 +140,6 @@ async def create_greenhouse_gas_request(
     current_user_id: int = Depends(get_current_user_id),
 ):
     form = await request.form()
-
     name = str(form.get("name", "")).strip()
 
     if not name:
@@ -187,16 +155,16 @@ async def create_greenhouse_gas_request(
         )
 
         if existing_draft is not None:
-            greenhouse_gas = serialize_greenhouse_gas(existing_draft)
+            greenhouse_gas = serialize_greenhouse_gas(
+                existing_draft
+            )
 
             published = await get_published_greenhouse_gases(
                 session=session,
             )
 
             first_greenhouse_gas_id = (
-                published[0].id
-                if published
-                else None
+                published[0].id if published else None
             )
 
             return templates.TemplateResponse(
@@ -209,9 +177,6 @@ async def create_greenhouse_gas_request(
                 },
             )
 
-        # URL-поля обязательны в БД, поэтому при нажатии «Далее»
-        # записываем стандартные URL, а не требуем несуществующие
-        # поля формы.
         draft = await create_draft_greenhouse_gas(
             session=session,
             name=name,
@@ -227,9 +192,7 @@ async def create_greenhouse_gas_request(
     greenhouse_gas = serialize_greenhouse_gas(draft)
 
     first_greenhouse_gas_id = (
-        published[0].id
-        if published
-        else None
+        published[0].id if published else None
     )
 
     return templates.TemplateResponse(
@@ -266,54 +229,54 @@ async def publish_greenhouse_gas_request(
 
     concentration_raw = form.get("concentration")
 
-    global_warming_potential = None
-
     if (
-        global_warming_potential_raw is not None
-        and str(global_warming_potential_raw).strip()
+        global_warming_potential_raw is None
+        or not str(global_warming_potential_raw).strip()
     ):
-        try:
-            global_warming_potential = float(
-                global_warming_potential_raw
-            )
-        except (TypeError, ValueError):
-            raise HTTPException(
-                status_code=400,
-                detail="Некорректное значение GWP100",
-            )
-
-        if global_warming_potential < 0:
-            raise HTTPException(
-                status_code=400,
-                detail="GWP100 не может быть отрицательным",
-            )
-
-    concentration = None
-
-    if (
-        concentration_raw is not None
-        and str(concentration_raw).strip()
-    ):
-        try:
-            concentration = float(concentration_raw)
-        except (TypeError, ValueError):
-            raise HTTPException(
-                status_code=400,
-                detail="Некорректное значение концентрации",
-            )
-
-        if concentration <= 0:
-            raise HTTPException(
-                status_code=400,
-                detail="Концентрация должна быть больше нуля",
-            )
-
-    temperature_change = None
-
-    if concentration is not None:
-        temperature_change = calculate_temperature_change(
-            concentration
+        raise HTTPException(
+            status_code=400,
+            detail="Необходимо указать GWP100",
         )
+
+    try:
+        global_warming_potential = float(
+            global_warming_potential_raw
+        )
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail="Некорректное значение GWP100",
+        )
+
+    if (
+        concentration_raw is None
+        or not str(concentration_raw).strip()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Необходимо указать концентрацию",
+        )
+
+    try:
+        concentration = float(concentration_raw)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail="Некорректное значение концентрации",
+        )
+
+    try:
+        temperature_change = calculate_temperature_change(
+            concentration_ppm=concentration,
+            global_warming_potential_100y=(
+                global_warming_potential
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
 
     async with async_session_maker() as session:
         draft = await get_draft_greenhouse_gas(
@@ -332,7 +295,9 @@ async def publish_greenhouse_gas_request(
             greenhouse_gas_id=draft.id,
             formula=formula or None,
             short_description=short_description or None,
-            global_warming_potential_100y=global_warming_potential,
+            global_warming_potential_100y=(
+                global_warming_potential
+            ),
             concentration_ppm=concentration,
             temperature_change_c=temperature_change,
         )
@@ -392,9 +357,7 @@ async def get_greenhouse_gas_catalog(
     ]
 
     first_greenhouse_gas_id = (
-        all_published[0].id
-        if all_published
-        else None
+        all_published[0].id if all_published else None
     )
 
     return templates.TemplateResponse(

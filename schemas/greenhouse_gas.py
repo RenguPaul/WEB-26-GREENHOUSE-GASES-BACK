@@ -75,7 +75,7 @@ class GreenhouseGasPublishRequest(BaseModel):
     )
     global_warming_potential_100y: float = Field(
         ...,
-        ge=0,
+        gt=0,
     )
 
 

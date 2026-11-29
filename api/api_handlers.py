@@ -14,6 +14,7 @@ from api.dependencies import (
     get_current_user_id,
     get_optional_current_user_id,
 )
+from core.climate import calculate_temperature_change
 from core.minio import (
     get_file_url,
     upload_file,
@@ -52,9 +53,6 @@ router = APIRouter(
 
 DEFAULT_IMAGE_URL = "/static/media/default-greenhouse.jpg"
 DEFAULT_VIDEO_URL = "/static/media/default-greenhouse.mp4"
-
-REFERENCE_CO2_PPM = 280.0
-CLIMATE_SENSITIVITY_C = 3.0
 
 
 def get_media_url(
@@ -158,10 +156,16 @@ async def get_greenhouse_gases(
         get_optional_current_user_id
     ),
 ):
-    if concentration is not None and concentration <= 0:
+    if (
+        concentration is not None
+        and (
+            not math.isfinite(concentration)
+            or concentration <= 0
+        )
+    ):
         raise HTTPException(
             status_code=400,
-            detail="Концентрация должна быть больше нуля",
+            detail="Концентрация должна быть конечным числом больше нуля",
         )
 
     async with async_session_maker() as session:
@@ -368,10 +372,22 @@ async def create_greenhouse_gas(
             detail="Название парникового газа не может быть пустым",
         )
 
-    if concentration_ppm is not None and concentration_ppm <= 0:
+    if concentration_ppm is not None and (
+        not math.isfinite(concentration_ppm)
+        or concentration_ppm <= 0
+    ):
         raise HTTPException(
             status_code=400,
-            detail="Концентрация должна быть больше нуля",
+            detail="Концентрация должна быть конечным числом больше нуля",
+        )
+
+    if global_warming_potential_100y is not None and (
+        not math.isfinite(global_warming_potential_100y)
+        or global_warming_potential_100y <= 0
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="GWP100 должен быть конечным числом больше нуля",
         )
 
     validate_image(image)
@@ -400,17 +416,6 @@ async def create_greenhouse_gas(
             prefix="video",
         )
 
-        temperature_change_c = None
-
-        if concentration_ppm is not None:
-            temperature_change_c = round(
-                CLIMATE_SENSITIVITY_C
-                * math.log2(
-                    concentration_ppm / REFERENCE_CO2_PPM
-                ),
-                1,
-            )
-
         async with async_session_maker() as session:
             greenhouse_gas = (
                 await create_api_draft_greenhouse_gas(
@@ -422,7 +427,7 @@ async def create_greenhouse_gas(
                         global_warming_potential_100y
                     ),
                     concentration_ppm=concentration_ppm,
-                    temperature_change_c=temperature_change_c,
+                    temperature_change_c=None,
                     image_filename=image_filename,
                     video_filename=video_filename,
                     creator_id=current_user_id,
@@ -477,13 +482,18 @@ async def publish_greenhouse_gas_api(
     data: GreenhouseGasPublishRequest,
     current_user_id: int = Depends(get_current_user_id),
 ):
-    temperature_change_c = round(
-        CLIMATE_SENSITIVITY_C
-        * math.log2(
-            data.concentration_ppm / REFERENCE_CO2_PPM
-        ),
-        1,
-    )
+    try:
+        temperature_change_c = calculate_temperature_change(
+            concentration_ppm=data.concentration_ppm,
+            global_warming_potential_100y=(
+                data.global_warming_potential_100y
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc),
+        ) from exc
 
     async with async_session_maker() as session:
         greenhouse_gas = await publish_api_greenhouse_gas(
